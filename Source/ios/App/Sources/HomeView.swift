@@ -1,5 +1,6 @@
 import StormCore
 import StormStreaming
+import StormInput
 import SwiftUI
 
 /// Tela inicial — mesma estrutura do Android (MainActivity.buildUi, MainActivity.kt:58-112):
@@ -10,6 +11,8 @@ struct HomeView: View {
     @State private var sixDof: Bool
     /// Sala VR aberta pelo atalho (sem PC, na Home da telona), como o tile "Sala VR" do MainActivity.
     @State private var roomOpen = false
+    /// 6DoF: "Abrir rastreamento 6DoF" abre a Sala em `trackSession` (MainActivity.toggle).
+    @State private var trackOpen = false
     private let settings: StormSettings
 
     init(settings: StormSettings = StormSettings()) {
@@ -60,6 +63,14 @@ struct HomeView: View {
         .background(Theme.screenBackground)
         .navigationBarHidden(true)
         .fullScreenCover(isPresented: $roomOpen) { VRRoomScreen(store: MoonlightStore()) }
+        .onAppear(perform: Self.applyBtForward)
+    }
+
+    /// `MainActivity.onResume`: reenvio dos controles Bluetooth ao PC pela preferência (padrão ligado) e, ligado, o hub escutando.
+    static func applyBtForward() {
+        BtForward.shared.host = StormSettings().host
+        BtForward.shared.enabled = BtForward.preference
+        if BtForward.preference { ControllerHub.shared.start() }
     }
 
     // MARK: topo: logo + nome + 💜 + ⚙
@@ -110,10 +121,23 @@ struct HomeView: View {
                  : "3DoF: só rotação pelo giroscópio. No iOS o envio só acontece com o app aberto (não há serviço em segundo plano).")
                 .font(.system(size: 12)).foregroundColor(Theme.muted)
 
-            NavigationLink(destination: HeadTrackingView()) {
-                Text(sixDof ? "Abrir rastreamento 6DoF" : "Abrir rastreamento 3DoF")
+            Group {
+            if sixDof {
+                Button {
+                    // toggle(): sem IP não abre ("Informe o IP do PC." no status)
+                    guard !host.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+                    settings.host = host.trimmingCharacters(in: .whitespaces)
+                    trackOpen = true
+                } label: { Text("Abrir rastreamento 6DoF") }
+                .buttonStyle(StormButtonStyle(primary: true))
+                .fullScreenCover(isPresented: $trackOpen) { VRRoomScreen(trackOnly: MoonlightStore()) }
+            } else {
+                NavigationLink(destination: HeadTrackingView()) {
+                    Text("Abrir rastreamento 3DoF")
+                }
+                .buttonStyle(StormButtonStyle(primary: true))
             }
-            .buttonStyle(StormButtonStyle(primary: true))
+            }
             .accessibilityHint(trackingFeature.availability.label)
 
             AvailabilityBadge(text: trackingFeature.availability.label, available: trackingFeature.availability.isUsable)
@@ -142,7 +166,7 @@ struct HomeView: View {
     private var statusText: String {
         let h = host.trimmingCharacters(in: .whitespaces)
         if h.isEmpty { return "Informe o IP do PC." }
-        return "PC: \(h):\(settings.port) · o rastreamento abre na próxima tela"
+        return sixDof ? "PC: \(h):\(settings.port) · modo 6DoF" : "PC: \(h):\(settings.port) · o rastreamento abre na próxima tela"
     }
 
     private func modeButton(title: String, selected: Bool, action: @escaping () -> Void) -> some View {

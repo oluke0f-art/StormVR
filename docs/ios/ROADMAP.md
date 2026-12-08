@@ -164,11 +164,15 @@ AVFoundation (3DoF), envio KBH1, diagnóstico 2D. Ficou para depois: cursor/arra
 **Riscos:** R2, R9.
 
 ## Fase 9 — Integração completa
+**Estado (2026-12-08): CÓDIGO CONCLUÍDO, testes no aparelho pendentes.** `EXTRA_TRACK_ONLY` portado: no 6DoF, "Abrir rastreamento 6DoF" abre a Sala em `trackSession` (tela cheia, Modo PC ligado, Moonlight na telona pelo painel; Voltar fecha), como no `MainActivity.toggle`. Saiu o "Abrir em: Modo PC" da tela Moonlight, que o original não tem. A sessão de 30 min no SteamVR e o Sunshine dependem do aparelho e do PC.
+
 **Entregas:** todos os fluxos juntos (sala + mãos + Moonlight + Modo PC + controles); `EXTRA_TRACK_ONLY` (SteamVR jogável via Apollo); persistência completa; diagnóstico.
 **Evidências:** sessão de 30 min jogando um título SteamVR via Apollo com cabeça 6DoF e mãos. Inclui a validação física com **Sunshine** (pendência P3-4 da Fase 3).
 **Estimativa:** 4–8 dias.
 
 ## Fase 10 — Testes, otimização e validação física
+**Estado (2026-12-08): REVISÃO DE CÓDIGO CONCLUÍDA; parte física pendente.** Todos os setores comparados com o Android (tabela de auditoria do `REGISTRO_DO_PORT.md`), invenções corrigidas e o relatório em `RELATORIO_ORIGINAL_X_INVENTADO.md`. Faltam os testes no aparelho com o óculos, Instruments e a política térmica.
+
 **Entregas:** campanha de medição (`TEST_PLAN.md` §4); otimizações guiadas por Instruments; política térmica; atualização da matriz para `DEVICE_VERIFIED` onde houver evidência; relatório final de incompatibilidades.
 **Estimativa:** 5–10 dias, fortemente dependentes de rodadas de teste no aparelho.
 
