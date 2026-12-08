@@ -89,6 +89,7 @@ notaria usando o app:
 
 **Coisas que inventamos e depois desfizemos** (para você saber que foram vistas): segurar 0,6 s nos botões, telona a 2,5 m,
 bolas menores nas mãos, telona salva entre aberturas e IP do PC tirado do Moonlight. Tudo voltou ao original.
+Também inventamos o desenho: mãos em linhas finas (já corrigido), cenário em grade e lasers com outras cores (todos já corrigidos).
 
 ## 5. O que foi testado e o que não foi
 
@@ -120,6 +121,20 @@ funciona**. O aparelho usado é um iPhone SE 2020 (iOS 18), **ainda sem o óculo
 
 Os testes pendentes estão em [`PHASE_8_CHECKLIST.md`](testes/PHASE_8_CHECKLIST.md) e em
 [`REGISTRO_DO_PORT.md`](REGISTRO_DO_PORT.md) §5. Este guia é atualizado conforme forem feitos.
+
+**Perguntas para você sobre a Sala 3D.** No iPhone vimos quatro coisas que, pelo código, seu app também faz. Detalhes em
+[`REGISTRO_DO_PORT.md`](REGISTRO_DO_PORT.md) §4.4. Não temos um Android para comparar, por isso perguntamos:
+1. No Android, fechar a mão inteira (sem pinçar) às vezes vira pinça e clica?
+2. O "Centrar" deveria trazer a telona de volta para a frente depois de ela ser arrastada pela barra? Hoje ele só
+   recentra a cabeça, nos dois apps.
+3. A telona balança quando você a arrasta segurando a pinça?
+4. As mãos funcionam pior dentro da sala do que no teste de rastreamento?
+5. Com o teclado aberto, o ponto do laser aparece sobre as teclas? No seu `drawLasers` ele fica 1 cm atrás da
+   superfície do teclado (`+kr[1]`); no iOS deixamos 1 cm à frente, para não ficar escondido.
+
+O desenho da mão no iOS (linhas finas e bolas de 8 mm) não era igual ao seu. Em 2026-12-07 ele passou a ser igual ao
+seu `drawHands`: ossos afinando (`jointR`), palma com espessura e a mesma luz. Em 2026-12-08 o cenário da sala
+(`drawRoom` e `ROOM_FS`) e as cores e o cabo dos lasers (`drawLasers`) também passaram a ser iguais aos seus ([`REGISTRO_DO_PORT.md`](REGISTRO_DO_PORT.md) §4.3).
 
 ## 6. O que ainda não foi portado
 

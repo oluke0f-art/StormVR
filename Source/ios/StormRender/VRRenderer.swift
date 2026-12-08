@@ -35,6 +35,8 @@ public final class VRRenderer: NSObject, MTKViewDelegate {
     public var passthrough = false
     /// Suavização da bolinha da pinça (0 = cola no meio dos dedos, 1 = bem suave; `st.pinchSmooth`).
     public var pinchSmooth: Float = 0.5
+    /// Modo leve (`st.lite`): a sala em cores lisas, sem padrões procedurais.
+    public var lite = false
     private var ballS = [SIMD3<Float>](repeating: .zero, count: 2), ballInit = [false, false]
     private var lastBall: Double = 0
     /// Pixels por milímetro da tela (para o deslocamento das imagens em mm).
@@ -53,7 +55,7 @@ public final class VRRenderer: NSObject, MTKViewDelegate {
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private let colorPS: MTLRenderPipelineState
-    private let spherePS: MTLRenderPipelineState
+    private let handPS: MTLRenderPipelineState
     private let surfColorPS: MTLRenderPipelineState
     private let surfVideoPS: MTLRenderPipelineState
     private let surfTexPS: MTLRenderPipelineState
@@ -66,10 +68,9 @@ public final class VRRenderer: NSObject, MTKViewDelegate {
     private let depthOn: MTLDepthStencilState
     private let depthOff: MTLDepthStencilState
     private var textureCache: CVMetalTextureCache?
-    private let roomLines: MTLBuffer
-    private let roomLineCount: Int
-    private let sphere: MTLBuffer
-    private let sphereCount: Int
+    private let roomPS: MTLRenderPipelineState
+    private let handSphere: MTLBuffer, handSphereCount: Int
+    private let handCyl: MTLBuffer, handCylCount: Int
     private var lensColor: MTLTexture?
     private var lensDepth: MTLTexture?
     private let painter: VRPanelPainter
@@ -91,8 +92,6 @@ public final class VRRenderer: NSObject, MTKViewDelegate {
     private var curEye = -1
 
     static let segs = 48
-    static let bones: [(Int, Int)] = [(0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8), (5, 9), (9, 10), (10, 11),
-                                      (11, 12), (9, 13), (13, 14), (14, 15), (15, 16), (13, 17), (17, 18), (18, 19), (19, 20), (0, 17)]
 
     /// Uniformes de um retângulo SOBRE A SUPERFÍCIE da telona (`drawSurf`): curva + órbita/giro feitas no shader.
     struct SurfU {
@@ -137,7 +136,8 @@ public final class VRRenderer: NSObject, MTKViewDelegate {
             return try? dev.makeRenderPipelineState(descriptor: d)
         }
         guard let c = pipe("vr_color_v", "vr_color_f"),
-              let s = pipe("vr_sphere_v", "vr_color_f"),
+              let s = pipe("vr_hand_v", "vr_hand_f"),
+              let rm = pipe("vr_room_v", "vr_room_f"),
               let sc = pipe("vr_surf_v", "vr_ucolor_f"),
               let sv = pipe("vr_surf_v", "vr_video_f", blend: .none),
               let st = pipe("vr_surf_v", "vr_tex_f", blend: .premul),
@@ -150,16 +150,16 @@ public final class VRRenderer: NSObject, MTKViewDelegate {
         let dOn = MTLDepthStencilDescriptor(); dOn.depthCompareFunction = .lessEqual; dOn.isDepthWriteEnabled = true
         let dOff = MTLDepthStencilDescriptor(); dOff.depthCompareFunction = .always; dOff.isDepthWriteEnabled = false
         guard let don = dev.makeDepthStencilState(descriptor: dOn), let doff = dev.makeDepthStencilState(descriptor: dOff) else { return nil }
-        let roomV = Self.buildRoom()
-        let sph = Self.buildSphere()
-        guard let rb = dev.makeBuffer(bytes: roomV, length: roomV.count * 4, options: .storageModeShared),
-              let sb = dev.makeBuffer(bytes: sph, length: sph.count * 4, options: .storageModeShared) else { return nil }
+        let sph = Self.buildSphere(), cyl = Self.buildCylinder()
+        guard let sb = dev.makeBuffer(bytes: sph, length: sph.count * 4, options: .storageModeShared),
+              let cb = dev.makeBuffer(bytes: cyl, length: cyl.count * 4, options: .storageModeShared) else { return nil }
         device = dev; queue = q
-        colorPS = c; spherePS = s; surfColorPS = sc; surfVideoPS = sv; surfTexPS = st; quadColorPS = qc; quadTexPS = qt
+        colorPS = c; handPS = s; surfColorPS = sc; surfVideoPS = sv; surfTexPS = st; quadColorPS = qc; quadTexPS = qt
         fsPS = fs; fsTexPS = fst; bgPS = bg; lensPS = lens
         depthOn = don; depthOff = doff
-        roomLines = rb; roomLineCount = roomV.count / 7
-        sphere = sb; sphereCount = sph.count / 3
+        roomPS = rm
+        handSphere = sb; handSphereCount = sph.count / 6
+        handCyl = cb; handCylCount = cyl.count / 6
         self.room = room
         painter = VRPanelPainter(device: dev)
         super.init()
@@ -410,10 +410,7 @@ public final class VRRenderer: NSObject, MTKViewDelegate {
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         } else {
             enc.setDepthStencilState(depthOn)
-            enc.setRenderPipelineState(colorPS)
-            enc.setVertexBuffer(roomLines, offset: 0, index: 0)
-            enc.setVertexBytes(&vp, length: 64, index: 1)
-            enc.drawPrimitives(type: .line, vertexStart: 0, vertexCount: roomLineCount)
+            drawRoom(enc, sc)
         }
         enc.setDepthStencilState(depthOn)
 
@@ -469,107 +466,277 @@ public final class VRRenderer: NSObject, MTKViewDelegate {
             enc.setFragmentTexture(kt, index: 2)
             drawQuad(enc, quadTexPS, c: SIMD3(k.cx, k.cy, k.cz), ax: r.columns.0 * k.w / 2, ay: r.columns.2 * k.h / 2, color: SIMD4(1, 1, 1, 1))
         }
+        drawHands(enc, input)                                    // VrRenderer: drawHands() antes de drawLasers()
         // lasers e pontos de mira
-        let cL = SIMD4<Float>(0.35, 0.6, 1, 0.9), cR = SIMD4<Float>(1, 0.55, 0.25, 0.9), cP = SIMD4<Float>(0.3, 1, 0.5, 1)
+        // VrRenderer: cLaserL, cLaserR, cPressed (branco ao apertar) e cWand (cabo do controle)
+        let cL = SIMD4<Float>(0.2, 0.6, 1, 1), cR = SIMD4<Float>(1, 0.35, 0.2, 1), cP = SIMD4<Float>(1, 1, 1, 1)
+        let cWand = SIMD4<Float>(0.25, 0.25, 0.28, 1)
         for i in 0..<2 {
-            let l = L[i]
-            let active = l.fromHand || (room.gazeOn && i == 1) || l.hover != .none
-            guard active else { continue }
+            let l = L[i]                                         // VrRenderer.drawLasers: os dois lasers, sempre
             let color = l.pressed ? cP : (i == 0 ? cL : cR)
-            if !l.fromHand { drawBeam(enc, l.origin, l.hit, width: l.pressed ? 0.012 : 0.006, color: color) }
+            if !l.fromHand {
+                drawBeam(enc, l.origin, l.hit, width: l.pressed ? 0.012 : 0.006, color: color)
+                let d = l.hit - l.origin, dl = simd_length(d)
+                if dl > 1e-4 { drawBeam(enc, l.origin - d / dl * 0.18, l.origin, width: 0.03, color: cWand) }   // cabo de 18 cm
+            }
             let ds: Float = l.fromHand ? (l.pressed ? 0.05 : 0.03) : (l.pressed ? 0.07 : 0.045)
             if l.hover == .keyboard || l.hover == .kbBar {
                 let r = room.kbRot
                 drawQuad(enc, quadColorPS, c: l.hit - r.columns.1 * 0.01, ax: r.columns.0 * ds * 0.3, ay: r.columns.2 * ds * 0.3, color: color)
-            } else if l.hover != .none || l.fromHand {
+            } else {
                 drawSurf(enc, surfColorPS, s0: l.ax, z0: l.az, w: ds, h: ds, depth: 0.012, color: color)
             }
         }
-        // mãos
-        var spheres: [SIMD4<Float>] = [], colors: [SIMD4<Float>] = [], lines: [Float] = []
-        for h in 0..<2 where !(input.handValid[h] && input.handPts[h].count >= 63) { ballInit[h] = false }   // mão perdida: a bolinha recomeça
-        for h in 0..<2 where input.handValid[h] && input.handPts[h].count >= 63 {
-            let p = input.handPts[h]
-            let col: SIMD4<Float> = h == 0 ? SIMD4(0.35, 0.6, 1, 1) : SIMD4(1, 0.6, 0.25, 1)
-            for j in 1..<21 where !(input.handPinch[h] && (j == 4 || j == 8)) {
-                spheres.append(SIMD4(p[j * 3], p[j * 3 + 1], p[j * 3 + 2], 0.008)); colors.append(col)
-            }
-            for (a, b) in Self.bones {
-                lines += [p[a * 3], p[a * 3 + 1], p[a * 3 + 2], col.x, col.y, col.z, 0.9]
-                lines += [p[b * 3], p[b * 3 + 1], p[b * 3 + 2], col.x, col.y, col.z, 0.9]
-            }
-            if input.handPinch[h] {                                       // pontas verdes pinçando
-                for j in [4, 8] { spheres.append(SIMD4(p[j * 3], p[j * 3 + 1], p[j * 3 + 2], 0.011)); colors.append(cP) }
-            }
-            if room.handLasers {                                          // bolinha entre os dedos: branca → verde ao fechar
-                let t: Float = input.handPinch[h] ? 1 : min(max((0.95 - input.handRatio[h]) / (0.95 - 0.40), 0), 1)
-                let target = SIMD3((p[12] + p[24]) / 2, (p[13] + p[25]) / 2, (p[14] + p[26]) / 2)
-                // suavização da bolinha (VrRenderer: tau = pinchSmooth · 0,18 s)
-                let bnow = ProcessInfo.processInfo.systemUptime
-                let bdt: Float = lastBall == 0 || bnow - lastBall > 0.2 ? 0.016 : min(max(Float(bnow - lastBall), 0.001), 0.1)
-                if h == 1 || !input.handValid[1] { lastBall = bnow }
-                let tau = pinchSmooth * 0.18
-                let ba: Float = tau < 0.003 || !ballInit[h] ? 1 : 1 - exp(-bdt / tau)
-                if !ballInit[h] { ballS[h] = target; ballInit[h] = true } else { ballS[h] += (target - ballS[h]) * ba }
-                let b = ballS[h]
-                spheres.append(SIMD4(b.x, b.y, b.z, 0.0058 + 0.0014 * t)); colors.append(SIMD4(1 - 0.7 * t, 1, 1 - 0.45 * t, 1))
-            }
-        }
-        if !lines.isEmpty {
-            enc.setRenderPipelineState(colorPS)
-            enc.setVertexBytes(lines, length: lines.count * 4, index: 0)
-            enc.setVertexBytes(&vp, length: 64, index: 1)
-            enc.drawPrimitives(type: .line, vertexStart: 0, vertexCount: lines.count / 7)
-        }
-        if !spheres.isEmpty {
-            enc.setRenderPipelineState(spherePS)
-            enc.setVertexBuffer(sphere, offset: 0, index: 0)
-            enc.setVertexBytes(&vp, length: 64, index: 1)
-            enc.setVertexBytes(spheres, length: spheres.count * 16, index: 2)
-            enc.setVertexBytes(colors, length: colors.count * 16, index: 3)
-            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: sphereCount, instanceCount: spheres.count)
-        }
     }
 
-    /// Chão em grade (1,6 m abaixo dos olhos) e um contorno de sala de 10 × 10 m. Vértices: posição + cor RGBA.
-    static func buildRoom() -> [Float] {
+    // ---------- mãos (VrRenderer.drawHands) ----------
+    /// Raio de cada articulação (VrRenderer `jointR`, já × 0,88: "dedos mais finos e elegantes").
+    public static let jointR: [Float] = ([
+        0.012,
+        0.0125, 0.0112, 0.0100, 0.0090,
+        0.0112, 0.0100, 0.0088, 0.0078,
+        0.0112, 0.0100, 0.0088, 0.0078,
+        0.0105, 0.0094, 0.0083, 0.0074,
+        0.0098, 0.0088, 0.0078, 0.0069
+    ] as [Float]).map { $0 * 0.88 }
+    /// Ossos dos dedos (afinando) e ossos da palma (11,5 mm), como `bones` e `palmBones`.
+    public static let bones: [Int] = [0, 1, 1, 2, 2, 3, 3, 4,
+                                      0, 5, 5, 6, 6, 7, 7, 8,
+                                      9, 10, 10, 11, 11, 12,
+                                      13, 14, 14, 15, 15, 16,
+                                      17, 18, 18, 19, 19, 20]
+    public static let palmBones: [Int] = [5, 9, 9, 13, 13, 17, 0, 17]
+    static let palmIdx: [Int] = [0, 1, 5, 0, 5, 9, 0, 9, 13, 0, 13, 17]
+    static let cHandL = SIMD4<Float>(0.55, 0.82, 1.00, 1)     // azul-gelo suave
+    static let cHandR = SIMD4<Float>(1.00, 0.70, 0.62, 1)     // coral suave
+    static let cPinch = SIMD4<Float>(0.30, 1.00, 0.55, 1)
+
+    /// Uniformes do HAND_VS/HAND_FS: uVP e uEye (posição da cabeça na cena).
+    struct HandU { var vp: simd_float4x4; var eye: SIMD4<Float> }
+    /// Uma peça da mão: uModel, uColor e uTaper (em `p.x`).
+    struct HandInst { var model: simd_float4x4; var color: SIMD4<Float>; var p: SIMD4<Float> }
+
+    /// `drawSphere`: escala r e translada.
+    static func sphereModel(_ c: SIMD3<Float>, _ r: Float) -> simd_float4x4 {
+        simd_float4x4(columns: (SIMD4(r, 0, 0, 0), SIMD4(0, r, 0, 0), SIMD4(0, 0, r, 0), SIMD4(c, 1)))
+    }
+
+    /// `drawBone`: cilindro de a até b, raio r0 no começo (o afinamento r1/r0 vai no uTaper). nil se o osso for nulo.
+    public static func boneModel(_ a: SIMD3<Float>, _ b: SIMD3<Float>, r0: Float) -> simd_float4x4? {
+        let d = b - a
+        let len = simd_length(d)
+        if len < 1e-4 { return nil }
+        let z = d / len
+        var x = SIMD3<Float>(-z.y, z.x, 0)
+        let xl = (x.x * x.x + x.y * x.y).squareRoot()
+        if xl < 1e-3 { x = SIMD3(1, 0, 0) } else { x /= xl }
+        let y = SIMD3<Float>(z.y * x.z - z.z * x.y, z.z * x.x - z.x * x.z, z.x * x.y - z.y * x.x)
+        return simd_float4x4(columns: (SIMD4(x * r0, 0), SIMD4(y * r0, 0), SIMD4(z * len, 0), SIMD4(a, 1)))
+    }
+
+    /// Palma com espessura: duas camadas deslocadas 7,5 mm ao longo da normal (posição + normal, 24 vértices).
+    public static func palmMesh(_ p: [Float]) -> [Float] {
         var v: [Float] = []
-        let floorZ: Float = -1.6
-        func line(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: SIMD4<Float>) {
-            v += [a.x, a.y, a.z, c.x, c.y, c.z, c.w, b.x, b.y, b.z, c.x, c.y, c.z, c.w]
+        v.reserveCapacity(24 * 6)
+        for layer in 0..<2 {
+            let sgn: Float = layer == 0 ? 1 : -1
+            for q in stride(from: 0, to: palmIdx.count, by: 3) {
+                let ia = palmIdx[q] * 3, ib = palmIdx[q + 1] * 3, ic = palmIdx[q + 2] * 3
+                let u = SIMD3(p[ib] - p[ia], p[ib + 1] - p[ia + 1], p[ib + 2] - p[ia + 2])
+                let w = SIMD3(p[ic] - p[ia], p[ic + 1] - p[ia + 1], p[ic + 2] - p[ia + 2])
+                var n = SIMD3<Float>(u.y * w.z - u.z * w.y, u.z * w.x - u.x * w.z, u.x * w.y - u.y * w.x)
+                n /= max(simd_length(n), 1e-6)
+                let off = 0.0075 * sgn
+                for i3 in [ia, ib, ic] {
+                    v += [p[i3] + n.x * off, p[i3 + 1] + n.y * off, p[i3 + 2] + n.z * off, n.x * sgn, n.y * sgn, n.z * sgn]
+                }
+            }
         }
-        let g = SIMD4<Float>(0.25, 0.3, 0.45, 0.8)
-        for i in -10...10 {
-            let f = Float(i) * 0.5
-            line(SIMD3(f, -5, floorZ), SIMD3(f, 5, floorZ), g)
-            line(SIMD3(-5, f, floorZ), SIMD3(5, f, floorZ), g)
-        }
-        let w = SIMD4<Float>(0.35, 0.3, 0.6, 0.8)
-        for (x, y) in [(-5, -5), (5, -5), (5, 5), (-5, 5)] as [(Float, Float)] {
-            line(SIMD3(x, y, floorZ), SIMD3(x, y, floorZ + 3), w)
-        }
-        let c: [(Float, Float)] = [(-5, -5), (5, -5), (5, 5), (-5, 5), (-5, -5)]
-        for i in 0..<4 { line(SIMD3(c[i].0, c[i].1, floorZ + 3), SIMD3(c[i + 1].0, c[i + 1].1, floorZ + 3), w) }
         return v
     }
 
-    /// Esfera unitária de baixa resolução (lista de triângulos, só posições).
-    static func buildSphere(lat: Int = 6, lon: Int = 10) -> [Float] {
+    private func drawHandMesh(_ enc: MTLRenderCommandEncoder, _ mesh: MTLBuffer, _ count: Int, _ inst: [HandInst]) {
+        guard !inst.isEmpty else { return }
+        enc.setVertexBuffer(mesh, offset: 0, index: 0)
+        enc.setVertexBytes(inst, length: inst.count * MemoryLayout<HandInst>.stride, index: 2)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: count, instanceCount: inst.count)
+    }
+
+    private func drawHands(_ enc: MTLRenderCommandEncoder, _ input: VRFrameInput) {
+        let ok = (0..<2).map { input.handValid[$0] && input.handPts[$0].count >= 63 }
+        for h in 0..<2 where !ok[h] { ballInit[h] = false }                // mão perdida: a bolinha recomeça
+        if !ok[0] && !ok[1] { return }
+        var u = HandU(vp: vp, eye: SIMD4(input.head, 1))
+        enc.setRenderPipelineState(handPS)
+        enc.setVertexBytes(&u, length: MemoryLayout<HandU>.stride, index: 1)
+        enc.setFragmentBytes(&u, length: MemoryLayout<HandU>.stride, index: 1)
+        let jr = Self.jointR
+        for h in 0..<2 where ok[h] {
+            let p = input.handPts[h]
+            func pt(_ i: Int) -> SIMD3<Float> { SIMD3(p[i * 3], p[i * 3 + 1], p[i * 3 + 2]) }
+            let base = h == 0 ? Self.cHandL : Self.cHandR
+            let pinch = input.handPinch[h]
+
+            // palma com espessura
+            let palm = Self.palmMesh(p)
+            let one = [HandInst(model: matrix_identity_float4x4, color: base, p: SIMD4(1, 0, 0, 0))]
+            enc.setVertexBytes(palm, length: palm.count * 4, index: 0)
+            enc.setVertexBytes(one, length: MemoryLayout<HandInst>.stride, index: 2)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: palm.count / 6)
+
+            // ossos dos dedos (afinando) e ossos da palma (mais grossos)
+            var cyl: [HandInst] = []
+            for b in stride(from: 0, to: Self.bones.count, by: 2) {
+                let a0 = Self.bones[b], b0 = Self.bones[b + 1]
+                if let m = Self.boneModel(pt(a0), pt(b0), r0: jr[a0]) { cyl.append(HandInst(model: m, color: base, p: SIMD4(jr[b0] / jr[a0], 0, 0, 0))) }
+            }
+            for b in stride(from: 0, to: Self.palmBones.count, by: 2) {
+                if let m = Self.boneModel(pt(Self.palmBones[b]), pt(Self.palmBones[b + 1]), r0: 0.0115) {
+                    cyl.append(HandInst(model: m, color: base, p: SIMD4(1, 0, 0, 0)))
+                }
+            }
+            drawHandMesh(enc, handCyl, handCylCount, cyl)
+
+            // articulações (arredondam as dobras), pontas verdes pinçando e a bolinha da pinça
+            var sph: [HandInst] = []
+            for i in 1..<21 {
+                if pinch && (i == 4 || i == 8) { continue }
+                if i == 12 || i == 16 || i == 20 { continue }                // pontas já arredondadas pelo afinamento do osso
+                sph.append(HandInst(model: Self.sphereModel(pt(i), jr[i] * 1.06), color: base, p: SIMD4(1, 0, 0, 0)))
+            }
+            if pinch {
+                sph.append(HandInst(model: Self.sphereModel(pt(4), jr[4] * 1.25), color: Self.cPinch, p: SIMD4(1, 0, 0, 0)))
+                sph.append(HandInst(model: Self.sphereModel(pt(8), jr[8] * 1.25), color: Self.cPinch, p: SIMD4(1, 0, 0, 0)))
+            }
+            if room.handLasers {                                          // bolinha = cursor, no meio da pinça real
+                let target = (pt(4) + pt(8)) / 2
+                // suavização da bolinha (tau = pinchSmooth · 0,18 s)
+                let bnow = ProcessInfo.processInfo.systemUptime
+                let bdt: Float = lastBall == 0 || bnow - lastBall > 0.2 ? 0.016 : min(max(Float(bnow - lastBall), 0.001), 0.1)
+                if h == 1 || !ok[1] { lastBall = bnow }
+                let tau = pinchSmooth * 0.18
+                let ba: Float = tau < 0.003 || !ballInit[h] ? 1 : 1 - exp(-bdt / tau)
+                if !ballInit[h] { ballS[h] = target; ballInit[h] = true } else { ballS[h] += (target - ballS[h]) * ba }
+                // a bolinha vai de branca a verde conforme a pinça se fecha
+                let t: Float = pinch ? 1 : min(max((0.95 - input.handRatio[h]) / (0.95 - 0.40), 0), 1)
+                sph.append(HandInst(model: Self.sphereModel(ballS[h], 0.0058 + 0.0014 * t), color: SIMD4(1 - 0.7 * t, 1, 1 - 0.45 * t, 1), p: SIMD4(1, 0, 0, 0)))
+            }
+            drawHandMesh(enc, handSphere, handSphereCount, sph)
+        }
+    }
+
+    // ---------- sala (VrRenderer.drawRoom) ----------
+    static let floorZ: Float = -2, ceilZ: Float = 3
+    static let cWood = SIMD4<Float>(1, 1, 1, 1)
+    static let cWall = SIMD4<Float>(0.17, 0.19, 0.30, 1)
+    static let cWall2 = SIMD4<Float>(0.22, 0.17, 0.26, 1)
+    static let cWhite = SIMD4<Float>(1, 1, 1, 1)
+    static let cGlow = SIMD4<Float>(0.25, 0.55, 1, 0.45)
+    static let cDark = SIMD4<Float>(0.06, 0.06, 0.08, 1)
+    static let cWindowFrame = SIMD4<Float>(0.03, 0.03, 0.04, 1)
+    static let cSofa = SIMD4<Float>(0.30, 0.13, 0.14, 1)
+    static let cSpeaker = SIMD4<Float>(0.10, 0.10, 0.12, 1)
+    static let cConsole = SIMD4<Float>(0.20, 0.12, 0.08, 1)
+    static let cLampHead = SIMD4<Float>(1, 0.85, 0.55, 1)
+    static let cPole = SIMD4<Float>(0.12, 0.12, 0.14, 1)
+
+    /// Uniformes do ROOM_VS/ROOM_FS: uVP, uModel, uColor, (uMode, uLite, uScale) e uLight.
+    struct RoomU { var vp: simd_float4x4; var model: simd_float4x4; var color: SIMD4<Float>; var p: SIMD4<Float>; var light: SIMD4<Float> }
+
+    /// `basis`: eixos u e v escalados (su, sv), normal n e origem t. O quad vai de −0,5 a 0,5.
+    public static func basis(_ u: SIMD3<Float>, _ v: SIMD3<Float>, _ n: SIMD3<Float>, _ t: SIMD3<Float>, _ su: Float, _ sv: Float) -> simd_float4x4 {
+        simd_float4x4(columns: (SIMD4(u * su, 0), SIMD4(v * sv, 0), SIMD4(n, 0), SIMD4(t, 1)))
+    }
+
+    private var roomLight = SIMD4<Float>(0, 2.5, 0.5, 1.7)
+
+    private func quadRoom(_ enc: MTLRenderCommandEncoder, _ m: simd_float4x4, _ c: SIMD4<Float>, _ mode: Float, _ sx: Float, _ sy: Float) {
+        var u = RoomU(vp: vp, model: m, color: c, p: SIMD4(mode, lite ? 1 : 0, sx, sy), light: roomLight)
+        enc.setRenderPipelineState(roomPS)
+        enc.setVertexBytes(&u, length: MemoryLayout<RoomU>.stride, index: 1)
+        enc.setFragmentBytes(&u, length: MemoryLayout<RoomU>.stride, index: 1)
+        enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+    }
+
+    private static func shade(_ c: SIMD4<Float>, _ f: Float) -> SIMD4<Float> { SIMD4(c.x * f, c.y * f, c.z * f, c.w) }
+
+    /// Caixa com 5 faces (sem fundo).
+    private func box(_ enc: MTLRenderCommandEncoder, _ cx: Float, _ cy: Float, _ cz: Float, _ sx: Float, _ sy: Float, _ sz: Float,
+                     _ c: SIMD4<Float>, _ mode: Float = 0) {
+        let X = SIMD3<Float>(1, 0, 0), Y = SIMD3<Float>(0, 1, 0), Z = SIMD3<Float>(0, 0, 1)
+        quadRoom(enc, Self.basis(X, Y, Z, SIMD3(cx, cy, cz + sz / 2), sx, sy), Self.shade(c, 1.0), mode, sx, sy)
+        quadRoom(enc, Self.basis(X, Z, -Y, SIMD3(cx, cy - sy / 2, cz), sx, sz), Self.shade(c, 0.8), mode, sx, sz)
+        quadRoom(enc, Self.basis(X, Z, Y, SIMD3(cx, cy + sy / 2, cz), sx, sz), Self.shade(c, 0.55), mode, sx, sz)
+        quadRoom(enc, Self.basis(Y, Z, X, SIMD3(cx - sx / 2, cy, cz), sy, sz), Self.shade(c, 0.65), mode, sy, sz)
+        quadRoom(enc, Self.basis(Y, Z, -X, SIMD3(cx + sx / 2, cy, cz), sy, sz), Self.shade(c, 0.65), mode, sy, sz)
+    }
+
+    private func drawRoom(_ enc: MTLRenderCommandEncoder, _ sc: VRScreen) {
+        roomLight = SIMD4(sc.wx, sc.distance - 0.5, sc.wz, 1.7)          // luz da tela iluminando a sala
+        let fz = Self.floorZ, cz = Self.ceilZ
+        let midZ = (fz + cz) / 2, hZ = cz - fz
+        let X = SIMD3<Float>(1, 0, 0), Y = SIMD3<Float>(0, 1, 0), Z = SIMD3<Float>(0, 0, 1)
+        // piso de madeira + tapete
+        quadRoom(enc, Self.basis(X, Y, Z, SIMD3(0, 0, fz), 10, 10), Self.cWood, 1, 10, 10)
+        quadRoom(enc, Self.basis(X, Y, Z, SIMD3(0, 0.3, fz + 0.006), 5.4, 4.2), Self.cWhite, 5, 5.4, 4.2)
+        // teto com luminárias embutidas
+        quadRoom(enc, Self.basis(X, Y, -Z, SIMD3(0, 0, cz), 10, 10), Self.cDark, 3, 10, 10)
+        // paredes (ripadas, rodapé e luz de teto)
+        quadRoom(enc, Self.basis(X, Z, -Y, SIMD3(0, 5, midZ), 10, hZ), Self.cWall, 2, 10, hZ)
+        quadRoom(enc, Self.basis(X, Z, Y, SIMD3(0, -5, midZ), 10, hZ), Self.cWall, 2, 10, hZ)
+        quadRoom(enc, Self.basis(Y, Z, -X, SIMD3(5, 0, midZ), 10, hZ), Self.cWall2, 2, 10, hZ)
+        quadRoom(enc, Self.basis(Y, Z, X, SIMD3(-5, 0, midZ), 10, hZ), Self.cWall2, 2, 10, hZ)
+        // brilho ambiente atrás da tela
+        quadRoom(enc, Self.basis(X, Z, -Y, SIMD3(sc.wx, 4.97, sc.wz), 9.5, 5.0), Self.cGlow, 4, 1, 1)
+        // janela noturna (parede leste) e estante (parede oeste)
+        quadRoom(enc, Self.basis(Y, Z, -X, SIMD3(4.985, 0.4, 0.7), 5.0, 2.7), Self.cWindowFrame, 8, 1, 1)
+        quadRoom(enc, Self.basis(Y, Z, -X, SIMD3(4.97, 0.4, 0.7), 4.8, 2.5), Self.cWhite, 6, 4.8, 2.5)
+        quadRoom(enc, Self.basis(Y, Z, X, SIMD3(-4.97, 0.2, 0.4), 7.0, 3.6), Self.cWhite, 7, 7.0, 3.6)
+        // móveis
+        box(enc, 0, 4.55, fz, 5.2, 0.7, 0.75, Self.cConsole)               // rack da TV
+        box(enc, -3.4, 4.5, fz, 0.55, 0.5, 2.3, Self.cSpeaker)             // caixas de som
+        box(enc, 3.4, 4.5, fz, 0.55, 0.5, 2.3, Self.cSpeaker)
+        box(enc, 0, -3.7, fz, 3.2, 1.0, 0.55, Self.cSofa)                  // sofá atrás
+        box(enc, 0, -4.15, fz + 0.55, 3.2, 0.25, 0.75, Self.cSofa)
+        box(enc, -1.55, -3.7, fz + 0.55, 0.25, 1.0, 0.3, Self.cSofa)
+        box(enc, 1.55, -3.7, fz + 0.55, 0.25, 1.0, 0.3, Self.cSofa)
+        // abajures de piso
+        for sx: Float in [-4.3, 4.3] {
+            box(enc, sx, 3.6, fz, 0.07, 0.07, 2.1, Self.cPole)
+            box(enc, sx, 3.6, fz + 2.1, 0.38, 0.38, 0.38, Self.cLampHead, 8)
+        }
+    }
+
+    /// Esfera unitária leve (VrRenderer `buildSphere`: 6 × 8), posição + normal por vértice.
+    public static func buildSphere(lat: Int = 6, lon: Int = 8) -> [Float] {
         func p(_ i: Int, _ j: Int) -> SIMD3<Float> {
-            let th = Float(i) / Float(lat) * .pi, ph = Float(j) / Float(lon) * 2 * .pi
+            let th = Float.pi * Float(i) / Float(lat), ph = 2 * Float.pi * Float(j) / Float(lon)
             return SIMD3(sin(th) * cos(ph), sin(th) * sin(ph), cos(th))
         }
         var v: [Float] = []
         for i in 0..<lat { for j in 0..<lon {
-            let a = p(i, j), b = p(i + 1, j), c = p(i + 1, j + 1), d = p(i, j + 1)
-            for q in [a, b, c, a, c, d] { v += [q.x, q.y, q.z] }
+            let p00 = p(i, j), p10 = p(i + 1, j), p01 = p(i, j + 1), p11 = p(i + 1, j + 1)
+            for q in [p00, p10, p01, p10, p11, p01] { v += [q.x, q.y, q.z, q.x, q.y, q.z] }
         } }
+        return v
+    }
+
+    /// Cilindro unitário de 8 lados, de z = 0 a z = 1 (VrRenderer `buildCylinder`), posição + normal por vértice.
+    public static func buildCylinder(sides: Int = 8) -> [Float] {
+        var v: [Float] = []
+        func put(_ c: Float, _ s: Float, _ z: Float) { v += [c, s, z, c, s, 0] }
+        for i in 0..<sides {
+            let t0 = 2 * Float.pi * Float(i) / Float(sides), t1 = 2 * Float.pi * Float(i + 1) / Float(sides)
+            let c0 = cos(t0), s0 = sin(t0), c1 = cos(t1), s1 = sin(t1)
+            put(c0, s0, 0); put(c1, s1, 0); put(c0, s0, 1)
+            put(c1, s1, 0); put(c1, s1, 1); put(c0, s0, 1)
+        }
         return v
     }
 }
 
-enum VRShaders {
-    static let source = """
+public enum VRShaders {
+    public static let source = """
     #include <metal_stdlib>
     using namespace metal;
     struct VOut { float4 pos [[position]]; float4 c; float2 uv; };
@@ -584,14 +751,135 @@ enum VRShaders {
     fragment float4 vr_color_f(VOut i [[stage_in]]) { return i.c; }
     fragment float4 vr_ucolor_f(VOut i [[stage_in]]) { return i.c; }
 
-    vertex VOut vr_sphere_v(const device float* v [[buffer(0)]], constant float4x4& vp [[buffer(1)]],
-                            const device float4* inst [[buffer(2)]], const device float4* col [[buffer(3)]],
-                            uint id [[vertex_id]], uint iid [[instance_id]]) {
-        VOut o; float3 n = float3(v[id * 3], v[id * 3 + 1], v[id * 3 + 2]);
-        float4 s = inst[iid];
-        o.pos = vp * float4(s.xyz + n * s.w, 1.0);
-        float l = 0.55 + 0.45 * max(n.z, 0.0);
-        o.c = float4(col[iid].rgb * l, col[iid].a); o.uv = float2(0); return o;
+    // Sala (VrRenderer.ROOM_VS / ROOM_FS): quad de −0,5 a 0,5 com uModel; padrões procedurais por modo.
+    struct RoomU { float4x4 vp; float4x4 model; float4 color; float4 p; float4 light; };
+    struct ROut { float4 pos [[position]]; float2 vPos; float3 w; };
+    vertex ROut vr_room_v(uint id [[vertex_id]], constant RoomU& u [[buffer(1)]]) {
+        float2 q = float2((id & 1) ? 0.5 : -0.5, (id & 2) ? 0.5 : -0.5);
+        float4 w = u.model * float4(q, 0.0, 1.0);
+        ROut o; o.vPos = q; o.w = w.xyz; o.pos = u.vp * w; return o;
+    }
+    inline float rhash(float2 p) { return fract(sin(dot(p, float2(127.1, 311.7))) * 43758.5453); }
+    fragment float4 vr_room_f(ROut i [[stage_in]], constant RoomU& u [[buffer(1)]]) {
+        float2 vPos = i.vPos; float3 vW = i.w;
+        float2 m = (vPos + 0.5) * u.p.zw;
+        float3 col = u.color.rgb;
+        float alpha = u.color.a;
+        int mode = int(u.p.x + 0.5);
+        if (mode == 8) return u.color;
+        if (mode == 4) {                                   // brilho radial (ambilight)
+            float r = length(vPos * 2.0);
+            float a = pow(clamp(1.0 - r, 0.0, 1.0), 2.0) * u.color.a;
+            return float4(u.color.rgb, a);
+        }
+        if (u.p.y > 0.5) {                                 // modo leve: cores lisas, sem padrões procedurais
+            float3 b = u.color.rgb;
+            if (mode == 1) b = float3(0.30, 0.18, 0.10);
+            else if (mode == 5) b = float3(0.16, 0.20, 0.38);
+            else if (mode == 6) return float4(0.04, 0.06, 0.16, 1.0);
+            else if (mode == 7) b = float3(0.22, 0.14, 0.09);
+            else if (mode == 3) b = float3(0.07, 0.07, 0.09);
+            float3 dv0 = vW - u.light.xyz;
+            float lt = u.light.w / (1.0 + 0.18 * dot(dv0, dv0));
+            return float4(b * (0.42 + lt * float3(0.75, 0.90, 1.10)), alpha);
+        }
+        if (mode == 6) {                                   // janela noturna com cidade
+            float3 sky = mix(float3(0.10, 0.12, 0.30), float3(0.01, 0.02, 0.08), vPos.y + 0.5);
+            float stars = step(0.993, rhash(floor(m * 45.0))) * step(0.0, vPos.y);
+            sky += float3(stars);
+            float col_i = floor(m.x * 3.0);
+            float bh = -0.5 + 0.12 + 0.32 * rhash(float2(col_i, 3.0));
+            if (vPos.y < bh) {
+                float2 cell = floor(m * float2(14.0, 9.0));
+                float2 f = fract(m * float2(14.0, 9.0));
+                float lit = step(0.55, rhash(cell)) * step(0.2, f.x) * step(f.x, 0.8) * step(0.25, f.y) * step(f.y, 0.75);
+                sky = float3(0.015, 0.015, 0.04) + lit * float3(1.0, 0.82, 0.45);
+            }
+            float d = abs(fract(vPos.x * 3.0) - 0.5);
+            if (d > 0.485 || abs(vPos.y) < 0.012) sky = float3(0.02);
+            return float4(sky, 1.0);
+        }
+        if (mode == 1) {                                   // piso de madeira
+            float pw = 0.2;
+            float pi_ = floor(m.x / pw);
+            float off = rhash(float2(pi_, 1.0)) * 1.7;
+            float seg = floor((m.y + off) / 1.6);
+            float h = rhash(float2(pi_, seg));
+            col = mix(float3(0.20, 0.11, 0.06), float3(0.38, 0.23, 0.12), h);
+            float grain = 0.5 + 0.5 * sin(m.x * 60.0 + h * 20.0 + sin(m.y * 4.0 + h * 9.0) * 2.0);
+            col *= 0.88 + 0.22 * grain;
+            float seam = step(fract(m.x / pw), 0.02);
+            float joint = step(fract((m.y + off) / 1.6), 0.005);
+            col *= 1.0 - 0.55 * max(seam, joint);
+        } else if (mode == 5) {                            // tapete
+            float2 q = abs(vPos) * 2.0;
+            float edge = max(q.x, q.y);
+            float border = step(0.90, edge);
+            float border2 = step(0.82, edge) - border;
+            col = mix(float3(0.10, 0.15, 0.32), float3(0.30, 0.12, 0.15), border2);
+            float dm = q.x + q.y;
+            float pat = step(0.5, fract(dm * 4.0));
+            col = mix(col, col * 1.45, pat * (1.0 - border - border2));
+            col = mix(col, float3(0.78, 0.62, 0.36), border);
+        } else if (mode == 3) {                            // teto com luminárias
+            float2 f = fract(m / 2.5);
+            float inside = step(0.3, f.x) * step(f.x, 0.7) * step(0.3, f.y) * step(f.y, 0.7);
+            if (inside > 0.5) return float4(1.0, 0.93, 0.80, 1.0);
+            col = float3(0.05, 0.05, 0.07);
+        } else if (mode == 2) {                            // parede ripada + rodapé + luz de teto
+            float f = fract(m.x / 0.16);
+            float slat = smoothstep(0.0, 0.2, f) * smoothstep(1.0, 0.8, f);
+            col *= 0.55 + 0.6 * slat;
+            if (vW.z < -1.8) col = float3(0.05, 0.05, 0.07);
+            if (vW.z > 2.86) {
+                float wv = 0.65 + 0.35 * sin(vW.x * 1.2 + vW.y * 1.2);
+                return float4(float3(0.30, 0.50, 1.0) * wv, 1.0);
+            }
+        } else if (mode == 7) {                            // estante com livros
+            float rows = 6.0;
+            float ry = (vPos.y + 0.5) * rows;
+            float row = floor(ry);
+            float fy = fract(ry);
+            float bx = m.x * 7.0;
+            float bi = floor(bx);
+            float bw = fract(bx);
+            float h = rhash(float2(bi, row));
+            float3 book = 0.30 + 0.65 * float3(rhash(float2(bi, row + 1.0)), rhash(float2(bi, row + 2.0)), rhash(float2(bi, row + 3.0)));
+            float bookH = 0.50 + 0.42 * h;
+            col = float3(0.04, 0.03, 0.025);
+            if (fy > 0.07 && fy < 0.07 + bookH * 0.9 && bw > 0.08 && bw < 0.92) col = book;
+            if (fy < 0.07) col = float3(0.30, 0.19, 0.10);
+        }
+        // luz da tela iluminando a sala
+        float3 dv = vW - u.light.xyz;
+        float lit = u.light.w / (1.0 + 0.18 * dot(dv, dv));
+        col = col * (0.42 + lit * float3(0.75, 0.90, 1.10));
+        return float4(col, alpha);
+    }
+
+    // Mãos (VrRenderer.HAND_VS / HAND_FS): uModel por instância, uTaper afina o osso em direção à ponta, luz + contorno.
+    struct HandU { float4x4 vp; float4 eye; };
+    struct HandInst { float4x4 model; float4 color; float4 p; };
+    struct HOut { float4 pos [[position]]; float3 n; float3 w; float4 c; };
+    vertex HOut vr_hand_v(const device float* v [[buffer(0)]], constant HandU& u [[buffer(1)]],
+                          const device HandInst* inst [[buffer(2)]], uint id [[vertex_id]], uint iid [[instance_id]]) {
+        uint b = id * 6;
+        float3 a = float3(v[b], v[b + 1], v[b + 2]);
+        float3 nr = float3(v[b + 3], v[b + 4], v[b + 5]);
+        HandInst I = inst[iid];
+        float k = mix(1.0, I.p.x, clamp(a.z, 0.0, 1.0));
+        float4 w = I.model * float4(a.xy * k, a.z, 1.0);
+        HOut o; o.w = w.xyz; o.n = (I.model * float4(nr, 0.0)).xyz; o.pos = u.vp * w; o.c = I.color; return o;
+    }
+    fragment float4 vr_hand_f(HOut i [[stage_in]], constant HandU& u [[buffer(1)]]) {
+        float3 n = normalize(i.n);
+        float3 v = normalize(u.eye.xyz - i.w);
+        if (dot(n, v) < 0.0) n = -n;
+        float3 l = normalize(float3(0.3, -0.5, 0.8));
+        float diff = 0.42 + 0.58 * max(dot(n, l), 0.0);
+        float rim = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 2.5);
+        float3 col = i.c.rgb * diff + float3(0.35, 0.70, 1.0) * rim * 0.65;
+        return float4(col, i.c.a);
     }
 
     // Retângulo sobre a superfície da telona (VrRenderer.SURF_VS): curva K, profundidade, órbita/giro (a, b).
